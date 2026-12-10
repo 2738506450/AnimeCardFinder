@@ -1,0 +1,22 @@
+name: 问题反馈
+description: 报告可复现的匹配、预览或导出问题
+body:
+  - type: input
+    id: version
+    attributes:
+      label: 程序版本和 Windows 版本
+      placeholder: v6，Windows 11
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤与结果
+      description: 请写明实际结果、预期结果，以及窗口中的错误信息。定位问题请附上实际与预期时码。
+    validations:
+      required: true
+  - type: textarea
+    id: media
+    attributes:
+      label: 片源和参考的格式
+      description: 可以提供容器、分辨率、帧率，以及公开参考帖号或自制短样片。

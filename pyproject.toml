@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anime-card-finder"
+version = "6.0.0"
+description = "Match animation reference clips to a local high-definition source and export the corresponding cuts."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/*"]
+dependencies = ["numpy==2.2.6"]
+
+[project.optional-dependencies]
+local-ffmpeg = ["imageio-ffmpeg==0.6.0"]
+build = ["pyinstaller==6.16.0", "pyinstaller-hooks-contrib==2026.10"]
+
+[project.scripts]
+anime-card-finder-cli = "anime_card_finder.match:main"
+
+[project.gui-scripts]
+anime-card-finder = "anime_card_finder.gui:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
