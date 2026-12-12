@@ -2,7 +2,7 @@
 
 [项目 MIT 许可](LICENSE)适用于本项目自身代码与文档。下表说明构建和运行时使用的第三方组件，附带的许可文本保留其原始版权声明。
 
-| 组件 | v6 使用方式 | 许可与资料 |
+| 组件 | v12.1 使用方式 | 许可与资料 |
 | --- | --- | --- |
 | Python 3.12.10 | 源码运行环境。PyInstaller 将 Python 运行时打入 Windows 程序。 | [随 Python 安装附带的许可](licenses/Python-LICENSE.txt) · [Python 官方许可](https://docs.python.org/3.12/license.html) |
 | Tcl/Tk 8.6 | GUI 由 Tkinter 调用 Tcl/Tk，Windows 程序包含其运行时。 | [Tk 许可文本](licenses/Tk-license.terms) · [Tcl 许可文本](licenses/Tcl-license.terms) |

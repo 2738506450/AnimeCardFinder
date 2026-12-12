@@ -30,6 +30,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\scripts\build.ps1
           $report = Join-Path $env:RUNNER_TEMP 'anime-card-finder-runtime.txt'
-          $exe = (Resolve-Path .\dist\AnimeCardFinder-6\AnimeCardFinder-6.exe).Path
+          $exe = (Resolve-Path .\dist\AnimeCardFinder-12.1\AnimeCardFinder-12.1.exe).Path
           $process = Start-Process -FilePath $exe -ArgumentList @('--check-runtime', ('"{0}"' -f $report)) -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $report)) { throw 'Windows runtime check failed.' }

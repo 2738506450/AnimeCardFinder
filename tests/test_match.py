@@ -50,7 +50,7 @@ class MatchTests(unittest.TestCase):
         with patch.object(match, 'monotonic', lambda: now[0]), patch.object(match, 'sleep', sleep):
             pace.reserve()
             pace.reserve()
-            self.assertEqual(now[0], 102.0)
+            self.assertEqual(now[0], 100.0 + match.BOORU_REQUEST_INTERVAL)
             pace.cooldown('45')
             with self.assertRaisesRegex(ValueError, '45'):
                 pace.reserve()

@@ -1,0 +1,9 @@
+VSVersionInfo(
+ ffi=FixedFileInfo(filevers=(12,1,0,0),prodvers=(12,1,0,0),mask=63,flags=0,OS=0x40004,fileType=1,subtype=0,date=(0,0)),
+ kids=[StringFileInfo([StringTable('080404B0',[
+ StringStruct('FileDescription','动画原画卡提取器'),
+ StringStruct('FileVersion','12.1.0.0'),
+ StringStruct('ProductName','AnimeCardFinder'),
+ StringStruct('ProductVersion','12.1.0'),
+ StringStruct('OriginalFilename','AnimeCardFinder-12.1.exe')])]),
+ VarFileInfo([VarStruct('Translation',[2052,1200])])])

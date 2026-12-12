@@ -21,3 +21,8 @@ dist/
 *.ts
 *.m2ts
 *.m4v
+
+*.acf.json
+*.media/
+*.sqlite*
+*.part

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "anime-card-finder"
-version = "6.0.0"
+version = "12.1.0"
 description = "Match animation reference clips to a local high-definition source and export the corresponding cuts."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -21,6 +21,9 @@ anime-card-finder-cli = "anime_card_finder.match:main"
 
 [project.gui-scripts]
 anime-card-finder = "anime_card_finder.gui:main"
+
+[tool.setuptools.package-data]
+anime_card_finder = ["desk.ico"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

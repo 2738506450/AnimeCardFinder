@@ -7,7 +7,7 @@
 ```powershell
 py -3.12 -m venv .venv
 $python = (Resolve-Path .\.venv\Scripts\python.exe).Path
-& $python -m pip install -e '.[build]'
+& $python -m pip install -e '.[build,local-ffmpeg]'
 & $python -m tkinter
 ```
 
@@ -27,7 +27,7 @@ $env:IMAGEIO_FFMPEG_EXE = 'C:\Tools\ffmpeg\bin\ffmpeg.exe'
 & $python -m unittest discover -s tests -v
 ```
 
-测试使用程序生成的短视频，以及模拟的站点响应。视频测试需要 FFmpeg 和 `libx264`。GitHub 工作流会执行同一组测试并构建 Windows 程序。
+测试使用程序生成的短视频，以及模拟的站点响应。视频测试需要 FFmpeg 和 `libx264`。还可分别运行 python tests/check_gui.py 与 python tests/check_v8_gui.py 进行隐藏窗口测试。
 
 ## Windows 打包
 
@@ -35,10 +35,4 @@ $env:IMAGEIO_FFMPEG_EXE = 'C:\Tools\ffmpeg\bin\ffmpeg.exe'
 .\scripts\build.ps1 -Python $python
 ```
 
-生成目录为 `dist\AnimeCardFinder-6\`。里面有 `AnimeCardFinder-6.exe`、使用说明、项目许可和第三方许可文本。构建脚本排除 `imageio-ffmpeg`。运行构建产物时，程序按以下顺序寻找 FFmpeg。
-
-1. `IMAGEIO_FFMPEG_EXE` 指定的绝对路径。
-2. 与 `AnimeCardFinder-6.exe` 同目录的 `ffmpeg.exe`。
-3. `PATH` 中的 `ffmpeg`。
-
-从构建输出启动程序，使用自制或本地合法持有的短样片跑通匹配、同步预览和导出。如要分发 Windows 应用，保留构建目录中的说明和许可文件。若另选把第三方 FFmpeg 也放进发行包，按你选用的具体构建核对对应源码、构建配置和许可。 [FFmpeg 许可说明](https://ffmpeg.org/legal.html)
+生成目录为 dist/AnimeCardFinder-12.1。Windows 发行包不包含 FFmpeg，运行时请自行提供支持 libx264 的 FFmpeg 7.1 或更新版本。

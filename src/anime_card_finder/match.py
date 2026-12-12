@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
-from dataclasses import asdict, dataclass
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass, replace
 from email.utils import parsedate_to_datetime
 import hashlib
 from html.parser import HTMLParser
@@ -15,7 +15,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from threading import Lock
+from threading import Lock, Event, local
+from functools import lru_cache
 from time import monotonic, sleep, time
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
@@ -40,13 +41,24 @@ REFERENCE_MAX_SECONDS = 90 * 60
 SHORT_REFERENCE_SECONDS = 5 * 60
 REFERENCE_DOWNLOAD_BYTES = 2 * 1024 ** 3
 STANDARD_RATES = (1.0, 1000 / 1001, 1001 / 1000, 24 / 25, 25 / 24)
-COARSE_RATES = (1.0, .96, .98, 1.02, 1.042, .94, 1.06)
-LONG_RATES = (*STANDARD_RATES, 24000 / 1001 / 25, 25 / (24000 / 1001), .98, 1.02, .94, 1.06)
-PREVIEW_WIDTH, PREVIEW_HEIGHT = 220, 126
+COARSE_RATES = (1.0,.5,.75,.8,.9,1.1,1.2,1.25,1.5,2., .96, .98, 1.02, 1.042, .94, 1.06)
+LONG_RATES = (*STANDARD_RATES,.5,.75,.8,.9,1.1,1.2,1.25,1.5,2., 24000 / 1001 / 25, 25 / (24000 / 1001), .98, 1.02, .94, 1.06)
+def screen_size():
+    if os.name=='nt':
+        import ctypes
+        u=ctypes.windll.user32
+        if u.GetSystemMetrics(0)<1280 or u.GetSystemMetrics(1)<850:
+            return 256,144
+        if u.GetSystemMetrics(0)<1400:
+            return 304,172
+    return 352,198
+
+
+PREVIEW_WIDTH, PREVIEW_HEIGHT = screen_size()
 PREVIEW_FILTER = (f'scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2,'
                   f'pad={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:(ow-iw)/2:(oh-ih)/2')
 BOORU_HOSTS = {'sakugabooru.com', 'www.sakugabooru.com', 'media.sakugabooru.com'}
-BOORU_REQUEST_INTERVAL = 2.0
+BOORU_REQUEST_INTERVAL = 5.0
 VIDEO_EXTENSIONS = {'.mp4', '.webm', '.gif', '.m4v'}
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
@@ -58,6 +70,8 @@ class Media:
     height: int
     fps: float
     ten_bit: bool
+    hdr: bool = False
+    pix: str = ""
 
 
 @dataclass(frozen=True)
@@ -70,6 +84,7 @@ class Candidate:
     boundary_score: float
     ref_start: float | None = None
     ref_end: float | None = None
+    episode: int = 0
 
 
 def seconds(value):
@@ -101,6 +116,9 @@ def ffmpeg_executable():
             return str(path)
         raise ValueError('IMAGEIO_FFMPEG_EXE 必须指向有效的 FFmpeg 可执行文件的绝对路径。')
     if getattr(sys, 'frozen', False):
+        bundled = Path(sys._MEIPASS) / 'ffmpeg.exe'
+        if bundled.is_file():
+            return str(bundled)
         companion = Path(sys.executable).with_name('ffmpeg.exe')
         if companion.is_file():
             return str(companion)
@@ -113,12 +131,78 @@ def ffmpeg_executable():
     return get_ffmpeg_exe()
 
 
+class Cancelled(Exception):
+    pass
+
+
+class Task:
+    def __init__(self):
+        self.stop = Event()
+        self.lock = Lock()
+        self.process = None
+
+    def cancel(self):
+        self.stop.set()
+        with self.lock:
+            if self.process and self.process.poll() is None:
+                self.process.kill()
+
+    def check(self):
+        if self.stop.is_set():
+            raise Cancelled()
+
+
+_worker = local()
+
+
+def checkpoint():
+    if task := getattr(_worker, 'task', None):
+        task.check()
+
+
+@contextmanager
+def running(task):
+    _worker.task = task
+    try:
+        yield
+    finally:
+        _worker.task = None
+
+
+@contextmanager
+def child(argv, **kwargs):
+    checkpoint()
+    task = getattr(_worker, 'task', None)
+    with subprocess.Popen(argv, creationflags=NO_WINDOW, **kwargs) as proc:
+        try:
+            if task:
+                with task.lock:
+                    task.process = proc
+                task.check()
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            if task:
+                with task.lock:
+                    task.process = None
+                task.check()
+
+
 def ffmpeg(*args):
+    # Never let a media file or playlist initiate HTTP requests.
+    args = list(args)
+    if '-i' in args:
+        idx = args.index('-i')
+        args[idx:idx] = ['-protocol_whitelist', 'file,pipe']
     return [ffmpeg_executable(), '-hide_banner', '-nostdin', *map(str, args)]
 
 
 def run(*args):
-    return subprocess.run(ffmpeg(*args), capture_output=True, creationflags=NO_WINDOW)
+    argv = ffmpeg(*args)
+    with child(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        stdout, stderr = proc.communicate()
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
 
 
 def fail(result, message):
@@ -140,7 +224,12 @@ def media_info(path):
         fail(result, '无法读取画面分辨率。')
     color = re.search(r'\b(?:[a-z0-9_]*(?:10|12|14|16)(?:le|be)|p010le|p016le)\b', stream)
     return Media(parse_time(':'.join(duration.groups())), *map(int, dimensions.groups()),
-                 float(fps[1]) if fps else 24.0, bool(color))
+                 float(fps[1]) if fps else 24.0, bool(color), 'smpte2084' in stream or 'arib-std-b67' in stream,
+                 (re.search(r'\b(yuv\w+|nv12|p010le|gbrp\w*|rgb24|gray)\b',stream) or [''])[0])
+
+
+class SitePaused(ValueError):
+    pass
 
 
 class BooruPace:
@@ -154,12 +243,17 @@ class BooruPace:
                 now = monotonic()
                 if now < self.retry_at:
                     wait = math.ceil(self.retry_at - now)
-                    raise ValueError(f'站点暂时限制请求。请等待约 {wait} 秒，或改用本地参考。')
+                    raise SitePaused(f'站点暂时限制请求。请等待约 {wait} 秒，或改用本地参考。')
                 delay = self.next_request - now
                 if delay <= 0:
                     self.next_request = now + BOORU_REQUEST_INTERVAL
                     return
-            sleep(delay)
+            task = getattr(_worker, 'task', None)
+            if task:
+                task.stop.wait(delay)
+                task.check()
+            else:
+                sleep(delay)
 
     def cooldown(self, header):
         delay = 60.0
@@ -194,15 +288,17 @@ def check_url(url):
 
 def open_public(url):
     check_url(url)
+    checkpoint()
     BOORU_PACE.reserve()
+    checkpoint()
     try:
         return build_opener(PublicRedirect()).open(
-            Request(url, headers={'User-Agent': 'AnimeCardFinder/6.0'}), timeout=18)
+            Request(url, headers={'User-Agent': 'AnimeCardFinder/12.1'}), timeout=18)
     except HTTPError as exc:
-        if exc.code in (429, 503):
+        if exc.code in (401, 403, 429) or exc.code >= 500:
             BOORU_PACE.cooldown(exc.headers.get('Retry-After'))
             exc.close()
-            raise ValueError(f'Sakugabooru 暂时限制请求（HTTP {exc.code}）。请稍后重试或使用本地参考。') from exc
+            raise SitePaused(f'Sakugabooru 暂不可用（HTTP {exc.code}）。请稍后重试或使用本地参考。') from exc
         raise
 
 
@@ -237,8 +333,19 @@ def post_video_url(html, page):
     raise ValueError('帖子未返回公开的视频文件。可选择已下载的参考片段。')
 
 
-def public_post_media(url, post_id):
-    endpoint = f'https://www.sakugabooru.com/post.json?tags=id%3A{post_id}&limit=1'
+def artist_metadata(post, categories):
+    # Only explicitly typed artist tags are suggested. Uploaders are not credits.
+    raw = post.get('tags', '')
+    raw = raw.split() if isinstance(raw, str) else raw if isinstance(raw, list) else []
+    tags = list(dict.fromkeys(t for t in raw if isinstance(t, str) and 0 < len(t) <= 120))[:300]
+    types = categories if isinstance(categories, dict) else {}
+    artists = [t for t in tags if types.get(t) in ('artist', 1, '1')
+               and t not in ('artist_unknown', 'unknown_artist', 'anonymous', 'unknown', 'presumed')]
+    return {'tags': tags, 'artists': artists, 'presumed': 'presumed' in tags or 'artist_unknown' in tags}
+
+
+def public_post_media(url, post_id, metadata=None):
+    endpoint = f'https://www.sakugabooru.com/post.json?tags=id%3A{post_id}&limit=1&api_version=2&include_tags=1'
     try:
         with open_public(endpoint) as response:
             entries = json.loads(response.read(256_000))
@@ -246,14 +353,20 @@ def public_post_media(url, post_id):
         if exc.code not in (404, 405, 406):
             raise
         entries = None
-    except (json.JSONDecodeError, UnicodeError):
-        entries = None
+    except (json.JSONDecodeError, UnicodeError) as exc:
+        raise SitePaused('站点返回了非预期内容，已暂停本批联网。') from exc
+    categories = {}
+    if isinstance(entries, dict):
+        categories = entries.get('tags', {})
+        entries = entries.get('posts', [])
     if isinstance(entries, list):
         for post in entries:
             if not isinstance(post, dict) or str(post.get('id')) != post_id:
                 continue
             if post.get('status') == 'deleted':
                 break
+            if metadata is not None:
+                metadata.update(artist_metadata(post, categories or post.get('tag_types', {})))
             media = post.get('file_url')
             if isinstance(media, str):
                 target = urljoin(endpoint, media)
@@ -266,7 +379,8 @@ def public_post_media(url, post_id):
         return post_video_url(response.read(4_000_000).decode('utf-8', 'replace'), response.url)
 
 
-def reference_file(reference, temporary):
+def reference_file(reference, temporary, metadata=None):
+    reference = str(reference)
     if not reference.lower().startswith(('https://', 'http://')):
         local = Path(reference).expanduser().resolve(strict=True)
         if not local.is_file():
@@ -284,25 +398,29 @@ def reference_file(reference, temporary):
             post_id = str(int(post[1]))
         key = hashlib.sha256((f'post:{post_id}' if post_id else url).encode()).hexdigest()
         directory = Path(temporary)
+        tags_file = directory / (key + '.tags.json')
         for suffix in VIDEO_EXTENSIONS:
             leased = directory / (key + suffix)
             if leased.is_file():
+                if metadata is not None and tags_file.is_file():
+                    metadata.update(json.loads(tags_file.read_text(encoding='utf8')))
                 return leased
         if post_id:
-            url = public_post_media(url, post_id)
+            url = public_post_media(url, post_id, metadata)
             extension = Path(urlsplit(url).path).suffix.lower()
         target = directory / (key + extension)
         part = directory / (uuid.uuid4().hex + '.part')
         try:
             with open_public(url) as response, part.open('wb') as output:
                 if 'text/html' in response.headers.get('Content-Type', ''):
-                    raise ValueError('网站返回了网页。可选择已下载的参考片段。')
+                    raise SitePaused('网站返回了网页。可选择已下载的参考片段。')
                 size = response.headers.get('Content-Length', '')
                 expected = int(size) if size.isdecimal() else None
                 if expected is not None and expected > REFERENCE_DOWNLOAD_BYTES:
                     raise ValueError('在线参考超过 2 GB，请使用本地文件。')
                 downloaded = 0
                 while chunk := response.read(1024 * 1024):
+                    checkpoint()
                     downloaded += len(chunk)
                     if downloaded > REFERENCE_DOWNLOAD_BYTES:
                         raise ValueError('在线参考超过 2 GB，请使用本地文件。')
@@ -310,25 +428,36 @@ def reference_file(reference, temporary):
                 if not downloaded or (expected is not None and downloaded != expected):
                     raise ValueError('参考文件下载不完整。请稍后重试或使用本地参考。')
             os.replace(part, target)
+            if metadata:
+                tags_file.write_text(json.dumps(metadata,ensure_ascii=False),encoding='utf8')
         finally:
             part.unlink(missing_ok=True)
         return target
+    except HTTPError as exc:
+        exc.close()
+        raise ValueError(f'在线参考读取失败（HTTP {exc.code}）。') from exc
     except OSError as exc:
-        raise ValueError(f'访问 Sakugabooru 失败（{exc}）。可选择已下载的参考片段。') from exc
+        raise SitePaused(f'访问 Sakugabooru 失败（{exc}）。可选择已下载的参考片段。') from exc
 
 
-def frame_batches(path, fps, start=0, duration=None, batch_size=64):
+GPU_SCAN=False
+
+
+def frame_batches(path, fps, start=0, duration=None, batch_size=64, gpu=False):
     options = ['-ss', f'{start:.6f}'] if start else []
     if duration is not None:
         options += ['-t', f'{duration:.6f}']
     filters = (f'fps={fps}:start_time=0:round=up,'
                f'scale={WIDTH}:{HEIGHT}:flags=area,format=gray')
+    if gpu:
+        options += ['-threads','1','-hwaccel','cuda','-hwaccel_output_format','cuda']
+        filters='hwdownload,format=nv12,'+filters
     argv = ffmpeg('-v', 'error', '-filter_threads', '2', *options, '-i', path,
                   '-map', '0:V:0', '-an', '-sn', '-vf', filters, '-threads', '1',
                   '-f', 'rawvideo', 'pipe:1')
     received = 0
     with tempfile.TemporaryFile() as errors:
-        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=errors, creationflags=NO_WINDOW) as process:
+        with child(argv, stdout=subprocess.PIPE, stderr=errors) as process:
             try:
                 while chunk := process.stdout.read(FRAME_BYTES * batch_size):
                     if len(chunk) % FRAME_BYTES:
@@ -413,13 +542,24 @@ def source_index(path, info, folder, say, label='正片'):
     # descriptors and a few batches need to stay in memory for the search.
     with tempfile.TemporaryFile() as samples_file:
         count = 0
-        with closing(frame_batches(path, INDEX_FPS)) as batches:
-            for batch in batches:
-                samples_file.write(batch)
-                count += len(batch)
-                position = min(count / INDEX_FPS, info.duration)
-                say(f'扫描{label} {position / info.duration:.0%} · {seconds(position)} / {total}')
-
+        accelerated=GPU_SCAN and not info.ten_bit and info.pix in ('yuv420p','nv12')
+        for gpu in ([True,False] if accelerated else [False]):
+            samples_file.seek(0)
+            samples_file.truncate()
+            count=0
+            try:
+                with closing(frame_batches(path, INDEX_FPS,gpu=gpu)) as batches:
+                    for batch in batches:
+                        samples_file.write(batch)
+                        count += len(batch)
+                        position=min(count/INDEX_FPS,info.duration)
+                        mode='CUDA' if gpu else 'CPU'
+                        say(f'{mode} 扫描{label} {position/info.duration:.0%} · {seconds(position)} / {total}')
+                break
+            except ValueError:
+                if not gpu: raise
+                say('硬件解码不可用，切回 CPU。')
+        # Sampled frames are now positioned independently below.
         say(f'正在建立{label}索引 · {total}')
         sample_positions = range(0, count, max(count // 240, 1))
         sample = np.empty((len(sample_positions), HEIGHT, WIDTH), dtype=np.uint8)
@@ -462,7 +602,7 @@ def coarse_candidates(source, reference, duration):
     return indexed_candidates(source, vectors, reliable, duration)
 
 
-def indexed_candidates(source, vectors, reliable, duration, anchor_count=28, search_rates=COARSE_RATES):
+def indexed_candidates(source, vectors, reliable, duration, anchor_count=28, search_rates=COARSE_RATES, *, ratings=False):
     samples = anchors(vectors, reliable, anchor_count)
     query = vectors[samples]
     best = np.full(len(source), -2.0)
@@ -477,9 +617,11 @@ def indexed_candidates(source, vectors, reliable, duration, anchor_count=28, sea
         return []
     overlap = max(offsets[-1] for _, offsets, _ in plans)
     for first in range(0, max(count for _, _, count in plans), COARSE_BLOCK):
+        checkpoint()
         block_end = first + COARSE_BLOCK
         similarity = query @ source[first:block_end + overlap].T
         for rate, offsets, count in plans:
+            checkpoint()
             last = min(block_end, count)
             if last <= first:
                 continue
@@ -495,25 +637,28 @@ def indexed_candidates(source, vectors, reliable, duration, anchor_count=28, sea
         index = int(best.argmax())
         if best[index] < .32:
             break
-        choices.append((index / INDEX_FPS, rates[index]))
+        choice = (index / INDEX_FPS, rates[index])
+        choices.append((*choice, float(best[index])) if ratings else choice)
         best[max(0, index - radius):index + radius + 1] = -2
     return choices
 
 
-def refine(path, info, area, bounds, speed, duration, ref_vectors, samples):
+def refine(path, info, area, bounds, speed, duration, ref_vectors, samples, transform=None):
     beginning, last_start = bounds
     ending = min(info.duration, last_start + duration * (max(speed, 1.042) + .025))
     source, _ = features(frames(path, FINE_FPS, beginning, ending - beginning), area)
+    if transform: source=transform(source)
     similarity = ref_vectors[samples] @ source.T
     starts = np.arange(min(len(source), round((last_start - beginning) * FINE_FPS) + 1))
     edge_length = FINE_FPS * min(.85, duration / 3)
     first = samples < edge_length
     last = samples >= duration * FINE_FPS - edge_length - 1
-    variants = sorted(set(list(STANDARD_RATES) + list(np.arange(speed - .017, speed + .018, .002))
+    variants = sorted(set([speed]+list(STANDARD_RATES) + list(np.arange(speed - .017, speed + .018, .002))
                           + list(np.arange(.95, 1.061, .005))),
                       key=lambda rate: abs(rate - 1))
     best = None
     for rate in variants:
+        checkpoint()
         valid = starts[beginning + starts / FINE_FPS + duration * rate <= info.duration + .021]
         offsets = np.rint(samples * rate).astype(int)
         valid = valid[valid + offsets[-1] < len(source)]
@@ -544,6 +689,7 @@ def segment_seeds(index, low):
     groups = {}
     width = 6
     for start in range(0, len(low) - width + 1, 3):
+        checkpoint()
         samples = np.flatnonzero(reliable[start:start + width])
         if len(samples) < 4 or len(index) < width:
             continue
@@ -595,6 +741,7 @@ def segment_matches(path, info, index, area, low, vectors, reliable, duration):
         center = round((shift + left / FINE_FPS - base) * FINE_FPS)
         best = None
         for delta in range(center - 22, center + 23):
+            checkpoint()
             indexes = np.arange(len(reference)) + delta
             valid = (indexes >= 0) & (indexes < len(source)) & reliable[left:right]
             values = np.zeros(len(reference))
@@ -636,6 +783,7 @@ def segment_matches(path, info, index, area, low, vectors, reliable, duration):
 def alignment_quality(source, reference, reliable, start, speed):
     values = np.zeros(len(reference), dtype=np.float32)
     for first in range(0, len(reference), 1024):
+        checkpoint()
         last = min(first + 1024, len(reference))
         expected = np.rint(start * INDEX_FPS + np.arange(first, last) * speed).astype(int)
         block = reference[first:last]
@@ -733,6 +881,18 @@ def long_candidates(source, info, source_vectors, area, reference, clip, cache, 
     return distinct
 
 
+def verify_short(index, low, candidates):
+    if not candidates:
+        return []
+    vectors, reliable = features(low, picture_area(low))
+    checked = []
+    for c in candidates:
+        score, coverage, continuous = alignment_quality(index, vectors, reliable, c.start, c.speed)
+        checked.append(replace(c, coverage=min(coverage, c.coverage),
+                               boundary_score=c.boundary_score if continuous and score >= .70 else 0.0))
+    return checked
+
+
 class SourceSearch:
     def __init__(self, source, cache=DEFAULT_CACHE):
         self.path = Path(source).resolve(strict=True)
@@ -740,14 +900,14 @@ class SourceSearch:
         self.cache = Path(cache)
         self.index = None
 
-    def locate(self, reference, say=print):
+    def locate(self, reference, say=print, *, allow_split=True, low=None, points=None, clip=None):
         source, info = self.path, self.info
         reference = Path(reference).resolve(strict=True)
-        clip = media_info(reference)
+        clip = clip or media_info(reference)
         if not .45 <= clip.duration <= REFERENCE_MAX_SECONDS:
             raise ValueError(f'参考片段须在 0.45 秒到 {REFERENCE_MAX_SECONDS // 60} 分钟之间。'
                              f'当前正片时长 {seconds(info.duration)}，可作为搜索来源。')
-        if clip.duration > info.duration * 1.06:
+        if clip.duration > info.duration * 2.001:
             raise ValueError('参考比正片还长，请检查两个输入的位置。')
         if self.index is None:
             self.index = source_index(source, info, self.cache, say)
@@ -756,11 +916,11 @@ class SourceSearch:
         index, area = self.index
         if clip.duration > SHORT_REFERENCE_SECONDS:
             return long_candidates(source, info, index, area, reference, clip, self.cache, say)
-        low = frames(reference, INDEX_FPS)
+        low = frames(reference, INDEX_FPS) if low is None else low
         if len(low) < 2:
             raise ValueError('参考太短。请提供包含连续画面的参考。')
         say(f'在整部正片中查找参考 · {seconds(info.duration)}')
-        points = coarse_candidates(index, low, clip.duration)
+        points = coarse_candidates(index, low, clip.duration) if points is None else points
         high = frames(reference, FINE_FPS)
         vectors, reliable = features(high, picture_area(high))
         samples = anchors(vectors, reliable, 56)
@@ -782,7 +942,10 @@ class SourceSearch:
         for candidate in sorted(candidates, key=lambda candidate: candidate.score, reverse=True):
             if all(abs(candidate.start - prior.start) > .15 for prior in distinct):
                 distinct.append(candidate)
-        if clip.duration >= 2.5 and confidence(distinct) not in {'相似度高', '多处相似'}:
+        if clip.duration >= 2.5:
+            say('正在核对整段画面连续性…')
+            distinct = verify_short(index, low, distinct)
+        if allow_split and clip.duration >= 2.5 and confidence(distinct) not in {'相似度高', '多处相似'}:
             say('整段未对齐，正在检查参考是否由多段镜头拼接。')
             split = segment_matches(source, info, index, area, low, vectors, reliable, clip.duration)
             if split:
@@ -831,28 +994,117 @@ def nearby_frame_times(source, position):
     return [int(value) * scale for value in re.findall(r'\bn:\s*\d+\s+pts:\s*(-?\d+)', details)]
 
 
-def export(source, start, end, work, artist, output=DEFAULT_OUTPUT, audio=True):
+@lru_cache(maxsize=256)
+def _near(path, stamp, second):
+    return tuple(nearby_frame_times(path, second))
+
+
+def times_at(path, position):
+    return _near(path, path.stat().st_mtime_ns, round(position))
+
+
+@lru_cache(maxsize=64)
+def _duration(path, stamp):
+    return media_info(path).duration
+
+
+def duration_of(path):
+    return _duration(path, path.stat().st_mtime_ns)
+
+
+def snap(path, position, duration, ending=False):
+    if ending and position >= duration - .005:
+        return duration
+    times = times_at(path, position)
+    if not times:
+        raise ValueError('附近没有可解码的视频帧。')
+    if ending and position > times[-1] and abs(duration-position) < position-times[-1]:
+        return duration
+    return min(times, key=lambda t: abs(t-position))
+
+
+def cut_bounds(path, start, end, duration):
+    first = snap(path, start, duration)
+    stop = snap(path, end, duration, True)
+    if stop <= first:
+        raise ValueError('起止时间落在同一帧上，请把结束时间延后。')
+    return first, stop
+
+
+def step_boundary(path, position, direction, ending):
+    duration = duration_of(path)
+    current = snap(path, position, duration, ending)
+    choices = list(times_at(path, current))
+    if ending:
+        choices.append(duration)
+    steps = [t for t in choices if (t-current)*direction > .00001]
+    if not steps:
+        raise ValueError('已到视频边界，附近没有更多帧。')
+    return min(steps, key=lambda t: abs(t-current))
+
+
+def exact_preview(path, start, end, fraction):
+    duration = duration_of(path)
+    first, stop = cut_bounds(path, start, end, duration)
+    point = first + fraction * (stop-first)
+    times = [t for t in times_at(path, point) if first <= t < stop]
+    if not times:
+        raise ValueError('附近没有可用帧。')
+    actual = min(times, key=lambda t: abs(t-point))
+    return still(path, max(0, actual - .000005)), actual
+
+
+@dataclass(frozen=True)
+class Cut:
+    source: Path
+    stamp: tuple
+    start: float
+    end: float
+    work: str
+    artist: str
+    output: Path
+    audio: bool
+    episode: str = ""
+    mode: str = "cpu"
+    ref: str = ""
+    tags: str = ""
+
+    def save(self):
+        if fingerprint(self.source) != self.stamp:
+            raise ValueError('正片已变化，请重新核对。')
+        return export(self.source, self.start, self.end, self.work, self.artist, self.output, self.audio, self.episode, self.mode)
+
+
+def fingerprint(path):
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns
+
+
+def export(source, start, end, work, artist, output=DEFAULT_OUTPUT, audio=True, episode="", mode="cpu"):
     source = Path(source).resolve(strict=True)
     info = media_info(source)
     if not 0 <= start < end <= info.duration + .002:
         raise ValueError('请选择正片范围内、至少一帧的起止时间。')
     work, artist = file_part(work), file_part(artist)
-    head = nearby_frame_times(source, start)
-    tail = head if end - start <= .8 else nearby_frame_times(source, end)
-    if not head:
-        raise ValueError('开始时间附近没有可解码的视频帧。')
-    first_frame = min(head, key=lambda time: abs(time - start))
-    # The end boundary is exclusive. Include the final source frame when the
-    # requested endpoint is the file end and there is no following boundary.
-    cut_end = min(tail, key=lambda time: abs(time - end)) if tail and end < info.duration - .005 else end
-    if cut_end <= first_frame:
-        raise ValueError('起止时间落在同一帧上，请把结束时间延后。')
+    first_frame, cut_end = cut_bounds(source, start, end, info.duration)
     folder = Path(output).expanduser().resolve() / work / artist
     folder.mkdir(parents=True, exist_ok=True)
-    label = f'作品 {work}，原画 {artist} [{seconds(start).replace(":", "-")}]'
-    temporary = folder / f'.anime-card-{uuid.uuid4().hex}.mp4'
+    title = work + (' · ' + file_part(episode) if episode else '')
+    label = f'作品 {title}，原画 {artist} [{seconds(first_frame).replace(":", "-")}]'
+    lossless=mode=='ffv1'
+    ext='.mkv' if lossless else '.mp4'
+    temporary = folder / f'.anime-card-{uuid.uuid4().hex}{ext}'
     sound = ['-map', '0:a:0?', '-c:a', 'aac', '-b:a', '256k'] if audio else ['-an']
     pixel = 'yuv420p10le' if info.ten_bit else 'yuv420p'
+    codec=['-c:v','libx264','-preset','medium','-crf','15','-pix_fmt',pixel]
+    mux=['-movflags','+faststart']
+    if lossless:
+        codec=['-c:v','ffv1','-level','3','-slicecrc','1']
+        if info.pix: codec+=['-pix_fmt','+'+info.pix]
+        sound=['-map','0:a:0?','-c:a','pcm_s24le'] if audio else ['-an']
+        mux=[]
+    elif mode=='nvenc' and not info.ten_bit and not info.hdr:
+        codec=['-c:v','h264_nvenc','-preset','p4','-cq','17','-b:v','0','-pix_fmt',pixel]
     seek = max(0, first_frame - .000005)
     stop = cut_end - .000005
     if stop <= seek:
@@ -860,16 +1112,19 @@ def export(source, start, end, work, artist, output=DEFAULT_OUTPUT, audio=True):
     try:
         result = run('-v', 'error', '-n', '-ss', f'{seek:.6f}', '-i', source,
                      '-t', f'{stop - seek:.6f}', '-map', '0:V:0', *sound, '-sn', '-dn',
-                     '-c:v', 'libx264', '-preset', 'medium', '-crf', '15', '-pix_fmt', pixel,
+                     *codec,
                      '-fps_mode:v', 'passthrough', '-enc_time_base:v', 'demux',
-                     '-movflags', '+faststart', '-map_metadata', '-1', '-map_chapters', '-1', temporary)
+                     *mux, '-map_metadata', '-1', '-map_chapters', '-1', temporary)
         if result.returncode:
+            if 'h264_nvenc' in codec:
+                checkpoint()
+                return export(source,start,end,work,artist,output,audio,episode,'cpu')
             fail(result, 'FFmpeg 导出失败。')
         media_info(temporary)
         serial = 1
         while True:
             suffix = '' if serial == 1 else f' ({serial})'
-            target = folder / f'{label}{suffix}.mp4'
+            target = folder / f'{label}{suffix}{ext}'
             try:
                 # Linking avoids exposing a partly written MP4 or replacing an existing clip.
                 os.link(temporary, target)
@@ -902,7 +1157,7 @@ def preview_strip(path, start, end, count):
     span = end - start
     result = run('-v', 'error', '-filter_threads', '1', '-ss', f'{start:.6f}', '-t', f'{span:.6f}',
                  '-i', path, '-map', '0:V:0', '-an', '-sn', '-frames:v', count, '-vf',
-                 f'fps={count}/{span:.6f}:start_time=0:round=up,{PREVIEW_FILTER}',
+                 f'fps={count}/{span:.6f}:start_time=0:round=up,{PREVIEW_FILTER},tpad=stop_mode=clone:stop={count}',
                  '-threads', '1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1')
     if result.returncode or len(result.stdout) != count * PREVIEW_WIDTH * PREVIEW_HEIGHT * 3:
         fail(result, '未能生成拖动预览的缩略帧。')
